@@ -66,10 +66,45 @@ pub(super) fn rebase_removal(
         }
         if current.start >= removed.start && current.end <= removed.end {
             removed.end = removed.end - current_len + other_len;
-        } else {
-            // Older offsets depend on this unprojectable, boundary-spanning replacement.
-            coordinates_known = false;
+            return false;
         }
+        let (now, then) = if undo {
+            (&change.new_text, &change.old_text)
+        } else {
+            (&change.old_text, &change.new_text)
+        };
+        if current.start < removed.start && current.end <= removed.end {
+            let tail = current.end - removed.start;
+            if now
+                .get(now.len() - tail..)
+                .is_some_and(|suffix| then.ends_with(suffix))
+            {
+                removed.start = removed.start - current_len + other_len;
+                removed.end = removed.end - current_len + other_len;
+                change.old_text.truncate(change.old_text.len() - tail);
+                change.new_text.truncate(change.new_text.len() - tail);
+                let start = change.old_range.start;
+                change.old_range = (start..start + change.old_text.len()).into();
+                change.new_range = (start..start + change.new_text.len()).into();
+                return change.old_text != change.new_text;
+            }
+        }
+        if current.start >= removed.start && current.end > removed.end {
+            let head = removed.end - current.start;
+            if now
+                .get(..head)
+                .is_some_and(|prefix| then.starts_with(prefix))
+            {
+                change.old_text.drain(..head);
+                change.new_text.drain(..head);
+                let start = removed.start;
+                change.old_range = (start..start + change.old_text.len()).into();
+                change.new_range = (start..start + change.new_text.len()).into();
+                return change.old_text != change.new_text;
+            }
+        }
+        // Without matching boundary text older offsets cannot be projected.
+        coordinates_known = false;
         false
     });
     stack.reverse();

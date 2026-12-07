@@ -880,6 +880,35 @@ impl InputState {
         self.isolate_replacement_history = was_isolated;
     }
 
+    /// Replace disjoint UTF-8 byte ranges in descending order as one undo
+    /// step, then emit a single change event for the complete edit.
+    pub fn replace_ranges_in_own_undo_step<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = (Range<usize>, &'a str)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut edits = edits.into_iter().peekable();
+        if edits.peek().is_none() {
+            return;
+        }
+        let (emits_events, disabled) = (self.emit_events, self.disabled);
+        self.emit_events = false;
+        self.disabled = false;
+        self.history.begin_isolated_group();
+        for (range, text) in edits {
+            let range = self.range_to_utf16(&range);
+            self.replace_text_in_range_silent(Some(range), text, window, cx);
+        }
+        self.history.finish_isolated_group();
+        self.disabled = disabled;
+        self.emit_events = emits_events;
+        self.reset_lsp_state();
+        if emits_events {
+            cx.emit(InputEvent::Change);
+        }
+    }
+
     /// Remove an external UTF-8 byte range without adding it to text Undo.
     /// Keep unrelated edits in both undo and redo. An empty historical edit
     /// at either boundary belongs to the retained text only when that

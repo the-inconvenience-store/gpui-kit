@@ -110,6 +110,17 @@ where
         self.last_changed_at = Instant::now();
     }
 
+    pub(crate) fn begin_isolated_group(&mut self) {
+        self.redos.clear();
+        self.version += 1;
+        self.start_grouping();
+    }
+
+    pub(crate) fn finish_isolated_group(&mut self) {
+        self.end_grouping();
+        self.version += 1;
+    }
+
     pub(crate) fn stacks_mut(&mut self) -> (&mut Vec<I>, &mut Vec<I>) {
         self.version += 1;
         (&mut self.undos, &mut self.redos)
