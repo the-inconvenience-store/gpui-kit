@@ -1,5 +1,5 @@
-use std::fmt::Debug;
 use instant::{Duration, Instant};
+use std::fmt::Debug;
 
 /// A HistoryItem represents a single change in the history.
 /// It must implement Clone and PartialEq to be used in the History.
@@ -97,7 +97,20 @@ where
     /// Push a new change to the history.
     pub fn push(&mut self, item: I) {
         let version = self.inc_version();
+        self.push_version(item, version);
+    }
 
+    /// Record one independent undo step and discard the superseded redo branch.
+    pub(crate) fn push_isolated(&mut self, item: I) {
+        self.redos.clear();
+        let version = self.version + 1;
+        self.push_version(item, version);
+        // Also prevent the next edit from joining this step.
+        self.version = version + 1;
+        self.last_changed_at = Instant::now();
+    }
+
+    fn push_version(&mut self, item: I, version: usize) {
         if self.undos.len() >= self.max_undos {
             self.undos.remove(0);
         }
@@ -206,6 +219,43 @@ mod tests {
         fn set_version(&mut self, version: usize) {
             self.version = version;
         }
+    }
+
+    #[test]
+    fn isolated_push_separates_both_neighbors_and_discards_the_old_redo_branch() {
+        let mut history: History<TabIndex> = History::new().group_interval(Duration::from_secs(60));
+        history.push(1.into());
+        history.push_isolated(2.into());
+        history.push(3.into());
+
+        let undo = |history: &mut History<TabIndex>| {
+            history
+                .undo()
+                .unwrap()
+                .into_iter()
+                .map(|item| item.tab_index)
+                .collect::<Vec<_>>()
+        };
+        let redo = |history: &mut History<TabIndex>| {
+            history
+                .redo()
+                .unwrap()
+                .into_iter()
+                .map(|item| item.tab_index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(undo(&mut history), [3]);
+        assert_eq!(undo(&mut history), [2]);
+        assert_eq!(undo(&mut history), [1]);
+        assert_eq!(redo(&mut history), [1]);
+        assert_eq!(redo(&mut history), [2]);
+        assert_eq!(redo(&mut history), [3]);
+
+        assert_eq!(undo(&mut history), [3]);
+        history.push_isolated(4.into());
+        assert!(history.redo().is_none());
+        assert_eq!(undo(&mut history), [4]);
+        assert_eq!(undo(&mut history), [2]);
     }
 
     #[test]

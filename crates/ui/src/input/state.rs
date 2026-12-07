@@ -344,6 +344,7 @@ pub struct InputState {
     pub(super) text: Rope,
     pub(super) display_map: DisplayMap,
     pub(super) history: History<Change>,
+    isolate_replacement_history: bool,
     pub(super) blink_cursor: Entity<BlinkCursor>,
     pub(super) loading: bool,
     /// Range in UTF-8 length for the selected text.
@@ -491,6 +492,7 @@ impl InputState {
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             blink_cursor,
             history,
+            isolate_replacement_history: false,
             selected_range: Selection::default(),
             search_panel: None,
             searchable: false,
@@ -862,6 +864,20 @@ impl InputState {
         self.replace_text_in_range_silent(None, &text, window, cx);
         self.selected_range = (self.selected_range.end..self.selected_range.end).into();
         self.disabled = was_disabled;
+    }
+
+    /// Like [`Self::replace`], but records the replacement as its own undo step,
+    /// separate from typing immediately before or after it.
+    pub fn replace_in_own_undo_step(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_isolated = self.isolate_replacement_history;
+        self.isolate_replacement_history = true;
+        self.replace(text, window, cx);
+        self.isolate_replacement_history = was_isolated;
     }
 
     fn replace_text(
@@ -2075,8 +2091,12 @@ impl InputState {
         let old_text = text.slice(range.clone()).to_string();
         let new_range = range.start..range.start + new_text.len();
 
-        self.history
-            .push(Change::new(range, &old_text, new_range, new_text));
+        let change = Change::new(range, &old_text, new_range, new_text);
+        if self.isolate_replacement_history {
+            self.history.push_isolated(change);
+        } else {
+            self.history.push(change);
+        }
     }
 
     pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
