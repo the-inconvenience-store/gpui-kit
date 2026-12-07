@@ -110,6 +110,60 @@ pub(super) fn rebase_removal(
     stack.reverse();
 }
 
+/// Rebase a stack through disjoint source slices moved to different byte
+/// offsets. Gaps in the old and new buffer are structural text, not history.
+pub(super) fn rebase_layout(stack: &mut Vec<Change>, pieces: &[(Range<usize>, usize)], undo: bool) {
+    if stack.is_empty() {
+        return;
+    }
+    let mut pieces = pieces.to_vec();
+    let mut incompatible = None;
+    for (entry, change) in stack.iter_mut().enumerate().rev() {
+        let (current, other) = if undo {
+            (&change.new_range, &change.old_range)
+        } else {
+            (&change.old_range, &change.new_range)
+        };
+        let Some(index) = pieces
+            .iter()
+            .position(|(source, _)| current.start >= source.start && current.end <= source.end)
+        else {
+            incompatible = Some((entry, change.version));
+            break;
+        };
+        let (source, destination) = &pieces[index];
+        let destination = *destination;
+        let start = destination + current.start - source.start;
+        let removed = current.end - current.start;
+        let inserted = other.end - other.start;
+        let resize = |offset: usize| offset - removed + inserted;
+        change.old_range = (start..start + change.old_text.len()).into();
+        change.new_range = (start..start + change.new_text.len()).into();
+        for (piece, (source, target)) in pieces.iter_mut().enumerate() {
+            if piece > index {
+                source.start = resize(source.start);
+            }
+            if piece >= index {
+                source.end = resize(source.end);
+            }
+            if *target > destination {
+                *target = resize(*target);
+            }
+        }
+    }
+    if let Some((entry, version)) = incompatible {
+        // A group is atomic; keep only newer groups whose edits are all
+        // contained in preserved slices.
+        let end = entry
+            + 1
+            + stack[entry + 1..]
+                .iter()
+                .take_while(|change| change.version == version)
+                .count();
+        stack.drain(..end);
+    }
+}
+
 impl HistoryItem for Change {
     fn version(&self) -> usize {
         self.version
@@ -117,5 +171,52 @@ impl HistoryItem for Change {
 
     fn set_version(&mut self, version: usize) {
         self.version = version;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocated_undo_and_redo_follow_each_text_slice() {
+        let pieces = [(0..4, 0), (4..8, 18), (12..18, 8)];
+        let mut undo = vec![
+            Change::new(4..8, "tail", 4..8, "TAIL"),
+            Change::new(16..16, "", 16..18, "++"),
+        ];
+        rebase_layout(&mut undo, &pieces, true);
+        let mut edited = "head\n\u{2063}same++\n\u{2063}TAIL".to_owned();
+        for change in undo.iter().rev() {
+            let range = change.new_range.start..change.new_range.end;
+            assert_eq!(&edited[range.clone()], change.new_text);
+            edited.replace_range(range, &change.old_text);
+        }
+        assert_eq!(edited, "head\n\u{2063}same\n\u{2063}tail");
+
+        let mut redo = vec![
+            Change::new(16..16, "", 16..18, "++"),
+            Change::new(4..8, "tail", 4..8, "TAIL"),
+        ];
+        rebase_layout(&mut redo, &[(0..4, 0), (4..8, 16), (12..16, 8)], false);
+        for change in redo.iter().rev() {
+            let range = change.old_range.start..change.old_range.end;
+            assert_eq!(&edited[range.clone()], change.old_text);
+            edited.replace_range(range, &change.new_text);
+        }
+        assert_eq!(edited, "head\n\u{2063}same++\n\u{2063}TAIL");
+    }
+
+    #[test]
+    fn a_group_crossing_a_new_boundary_is_dropped_atomically() {
+        let crossing = Change::new(1..3, "ab", 1..3, "AB");
+        let same_group = Change::new(5..6, "c", 5..6, "C");
+        let mut later = Change::new(6..7, "d", 6..7, "D");
+        later.set_version(1);
+        let mut undo = vec![crossing, same_group, later];
+        rebase_layout(&mut undo, &[(0..2, 0), (2..8, 6)], true);
+        assert_eq!(undo.len(), 1);
+        assert_eq!(undo[0].new_range.start, 10);
+        assert_eq!(undo[0].old_text, "d");
     }
 }

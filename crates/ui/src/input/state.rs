@@ -24,7 +24,7 @@ use unicode_segmentation::*;
 use super::{
     DisplayMap, MASK_CHAR,
     blink_cursor::BlinkCursor,
-    change::{Change, rebase_removal},
+    change::{Change, rebase_layout, rebase_removal},
     decorations::DecorationCollections,
     element::{EditorScrollbarSnapshot, TextElement},
     mask_pattern::{MaskPattern, normalize_number_input},
@@ -924,12 +924,39 @@ impl InputState {
         rebase_removal(undos, removed.clone(), true, keep_boundary_edits);
         rebase_removal(redos, removed.clone(), false, keep_boundary_edits);
         let range = self.range_to_utf16(&removed);
+        self.replace_external_range(range, "", window, cx);
+    }
+
+    /// Replace the buffer after an external structural edit without placing
+    /// it in Undo. `pieces` maps sorted, disjoint old UTF-8 byte ranges to
+    /// their new positions; bytes in each mapped piece are unchanged.
+    pub fn replace_layout_outside_history(
+        &mut self,
+        text: &str,
+        pieces: &[(Range<usize>, usize)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (undos, redos) = self.history.stacks_mut();
+        rebase_layout(undos, pieces, true);
+        rebase_layout(redos, pieces, false);
+        let range = self.range_to_utf16(&(0..self.text.len()));
+        self.replace_external_range(range, text, window, cx);
+    }
+
+    fn replace_external_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (ignored, emits_events, disabled) =
             (self.history.ignore, self.emit_events, self.disabled);
         self.history.ignore = true;
         self.emit_events = false;
         self.disabled = false;
-        self.replace_text_in_range_silent(Some(range), "", window, cx);
+        self.replace_text_in_range_silent(Some(range), text, window, cx);
         self.disabled = disabled;
         self.emit_events = emits_events;
         self.history.ignore = ignored;
