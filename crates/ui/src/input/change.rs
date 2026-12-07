@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, ops::Range};
 
 use crate::{history::HistoryItem, input::Selection};
 
@@ -26,6 +26,53 @@ impl Change {
             version: 0,
         }
     }
+}
+
+/// Project an external removal through each historical text state, starting
+/// with the most recent entry on this undo or redo stack.
+pub(super) fn rebase_removal(
+    stack: &mut Vec<Change>,
+    mut removed: Range<usize>,
+    undo: bool,
+    (keep_left, keep_right): (bool, bool),
+) {
+    let mut coordinates_known = true;
+    stack.reverse();
+    stack.retain_mut(|change| {
+        if !coordinates_known {
+            return false;
+        }
+        let (current, other) = if undo {
+            (&change.new_range, &change.old_range)
+        } else {
+            (&change.old_range, &change.new_range)
+        };
+        let current_len = current.end - current.start;
+        let other_len = other.end - other.start;
+        if current.end < removed.start
+            || (current.end == removed.start && (current_len != 0 || keep_left))
+        {
+            removed.start = removed.start - current_len + other_len;
+            removed.end = removed.end - current_len + other_len;
+            return true;
+        }
+        if current.start > removed.end
+            || (current.start == removed.end && (current_len != 0 || keep_right))
+        {
+            let len = removed.len();
+            change.old_range = (change.old_range.start - len..change.old_range.end - len).into();
+            change.new_range = (change.new_range.start - len..change.new_range.end - len).into();
+            return true;
+        }
+        if current.start >= removed.start && current.end <= removed.end {
+            removed.end = removed.end - current_len + other_len;
+        } else {
+            // Older offsets depend on this unprojectable, boundary-spanning replacement.
+            coordinates_known = false;
+        }
+        false
+    });
+    stack.reverse();
 }
 
 impl HistoryItem for Change {

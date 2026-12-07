@@ -24,7 +24,7 @@ use unicode_segmentation::*;
 use super::{
     DisplayMap, MASK_CHAR,
     blink_cursor::BlinkCursor,
-    change::Change,
+    change::{Change, rebase_removal},
     decorations::DecorationCollections,
     element::{EditorScrollbarSnapshot, TextElement},
     mask_pattern::{MaskPattern, normalize_number_input},
@@ -878,6 +878,34 @@ impl InputState {
         self.isolate_replacement_history = true;
         self.replace(text, window, cx);
         self.isolate_replacement_history = was_isolated;
+    }
+
+    /// Remove an external UTF-8 byte range without adding it to text Undo.
+    /// Keep unrelated edits in both undo and redo. An empty historical edit
+    /// at either boundary belongs to the retained text only when that
+    /// boundary's flag in `keep_boundary_edits` is true.
+    pub fn remove_outside_history(
+        &mut self,
+        removed: Range<usize>,
+        keep_boundary_edits: (bool, bool),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (undos, redos) = self.history.stacks_mut();
+        rebase_removal(undos, removed.clone(), true, keep_boundary_edits);
+        rebase_removal(redos, removed.clone(), false, keep_boundary_edits);
+        let range = self.range_to_utf16(&removed);
+        let (ignored, emits_events, disabled) =
+            (self.history.ignore, self.emit_events, self.disabled);
+        self.history.ignore = true;
+        self.emit_events = false;
+        self.disabled = false;
+        self.replace_text_in_range_silent(Some(range), "", window, cx);
+        self.disabled = disabled;
+        self.emit_events = emits_events;
+        self.history.ignore = ignored;
+        self.reset_lsp_state();
+        cx.notify();
     }
 
     fn replace_text(
@@ -3861,6 +3889,30 @@ ORDER BY id
                 // Redo reapplies the replacement.
                 state.redo(&Redo, window, cx);
                 assert_eq!(state.value(), "second");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn external_removal_preserves_surviving_undo_and_redo(cx: &mut TestAppContext) {
+        let view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |input, cx| {
+                input.set_value("α\nremove\nsurvive", window, cx);
+                input.set_selected_range(3..9, cx);
+                input.replace_in_own_undo_step("deleted", window, cx);
+                let end = input.value().len();
+                input.set_selected_range(end..end, cx);
+                input.replace_in_own_undo_step("!", window, cx);
+                input.undo(&Undo, window, cx);
+                input.remove_outside_history(3..11, (false, true), window, cx);
+                assert_eq!(input.value(), "α\nsurvive");
+                input.redo(&Redo, window, cx);
+                assert_eq!(input.value(), "α\nsurvive!");
+                input.undo(&Undo, window, cx);
+                input.undo(&Undo, window, cx);
+                assert_eq!(input.value(), "α\nsurvive");
             });
         });
     }

@@ -110,6 +110,11 @@ where
         self.last_changed_at = Instant::now();
     }
 
+    pub(crate) fn stacks_mut(&mut self) -> (&mut Vec<I>, &mut Vec<I>) {
+        self.version += 1;
+        (&mut self.undos, &mut self.redos)
+    }
+
     fn push_version(&mut self, item: I, version: usize) {
         if self.undos.len() >= self.max_undos {
             self.undos.remove(0);
