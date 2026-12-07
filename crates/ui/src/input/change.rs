@@ -110,58 +110,113 @@ pub(super) fn rebase_removal(
     stack.reverse();
 }
 
-/// Rebase a stack through disjoint source slices moved to different byte
-/// offsets. Gaps in the old and new buffer are structural text, not history.
+/// Rebase a stack through disjoint source slices moved to different offsets.
+/// Keep a whole Undo group or none of it; rejected edits still advance the
+/// original coordinates so independent, older history can remain usable.
 pub(super) fn rebase_layout(stack: &mut Vec<Change>, pieces: &[(Range<usize>, usize)], undo: bool) {
     if stack.is_empty() {
         return;
     }
     let mut pieces = pieces.to_vec();
-    let mut incompatible = None;
-    for (entry, change) in stack.iter_mut().enumerate().rev() {
-        let (current, other) = if undo {
-            (&change.new_range, &change.old_range)
+    let mut trial = Vec::new();
+    let mut mapped = Vec::new();
+    let mut rejected = Vec::new();
+    for group in stack.chunk_by_mut(|a, b| a.version == b.version).rev() {
+        trial.clone_from(&pieces);
+        mapped.clear();
+        for change in group.iter().rev() {
+            let (current, prior_len) = change.projection(undo);
+            let Some(start) = project_layout_edit(&mut trial, current, prior_len) else {
+                break;
+            };
+            mapped.push(start);
+        }
+        if mapped.len() == group.len() {
+            std::mem::swap(&mut pieces, &mut trial);
+            for (change, &start) in group.iter_mut().rev().zip(&mapped) {
+                change.old_range = (start..start + change.old_text.len()).into();
+                change.new_range = (start..start + change.new_text.len()).into();
+            }
         } else {
-            (&change.old_range, &change.new_range)
-        };
-        let Some(index) = pieces
-            .iter()
-            .position(|(source, _)| current.start >= source.start && current.end <= source.end)
-        else {
-            incompatible = Some((entry, change.version));
-            break;
-        };
-        let (source, destination) = &pieces[index];
-        let destination = *destination;
-        let start = destination + current.start - source.start;
-        let removed = current.end - current.start;
-        let inserted = other.end - other.start;
-        let resize = |offset: usize| offset - removed + inserted;
-        change.old_range = (start..start + change.old_text.len()).into();
-        change.new_range = (start..start + change.new_text.len()).into();
-        for (piece, (source, target)) in pieces.iter_mut().enumerate() {
-            if piece > index {
-                source.start = resize(source.start);
-            }
-            if piece >= index {
-                source.end = resize(source.end);
-            }
-            if *target > destination {
-                *target = resize(*target);
+            rejected.push(group[0].version);
+            for change in group.iter().rev() {
+                let (current, prior_len) = change.projection(undo);
+                skip_layout_edit(&mut pieces, &mut trial, current, prior_len);
             }
         }
     }
-    if let Some((entry, version)) = incompatible {
-        // A group is atomic; keep only newer groups whose edits are all
-        // contained in preserved slices.
-        let end = entry
-            + 1
-            + stack[entry + 1..]
-                .iter()
-                .take_while(|change| change.version == version)
-                .count();
-        stack.drain(..end);
+    if !rejected.is_empty() {
+        rejected.sort_unstable();
+        stack.retain(|change| rejected.binary_search(&change.version).is_err());
     }
+}
+
+impl Change {
+    fn projection(&self, undo: bool) -> (Range<usize>, usize) {
+        let (current, prior) = if undo {
+            (&self.new_range, &self.old_range)
+        } else {
+            (&self.old_range, &self.new_range)
+        };
+        (current.start..current.end, prior.end - prior.start)
+    }
+}
+
+fn project_layout_edit(
+    pieces: &mut [(Range<usize>, usize)],
+    current: Range<usize>,
+    prior_len: usize,
+) -> Option<usize> {
+    let index = pieces
+        .iter()
+        .position(|(source, _)| current.start >= source.start && current.end <= source.end)?;
+    let (source, destination) = &pieces[index];
+    let destination = *destination;
+    let start = destination + (current.start - source.start);
+    let resize = |offset: usize| offset - current.len() + prior_len;
+    for (index_of_piece, (source, target)) in pieces.iter_mut().enumerate() {
+        if index_of_piece > index {
+            source.start = resize(source.start);
+        }
+        if index_of_piece >= index {
+            source.end = resize(source.end);
+        }
+        if *target > destination {
+            *target = resize(*target);
+        }
+    }
+    Some(start)
+}
+
+fn skip_layout_edit(
+    pieces: &mut Vec<(Range<usize>, usize)>,
+    spare: &mut Vec<(Range<usize>, usize)>,
+    current: Range<usize>,
+    prior_len: usize,
+) {
+    spare.clear();
+    let resize = |offset: usize| offset - current.len() + prior_len;
+    for (source, target) in &*pieces {
+        let target = *target;
+        if source.end <= current.start {
+            spare.push((source.clone(), target));
+        } else if source.start >= current.end {
+            spare.push((resize(source.start)..resize(source.end), target));
+        } else {
+            // This edit remains in the published buffer. The original stack
+            // continues past it; only the untouched ends can still be mapped.
+            if source.start < current.start {
+                spare.push((source.start..current.start, target));
+            }
+            if source.end > current.end {
+                spare.push((
+                    resize(current.end)..resize(source.end),
+                    target + (current.end - source.start),
+                ));
+            }
+        }
+    }
+    std::mem::swap(pieces, spare);
 }
 
 impl HistoryItem for Change {
@@ -209,14 +264,18 @@ mod tests {
 
     #[test]
     fn a_group_crossing_a_new_boundary_is_dropped_atomically() {
-        let crossing = Change::new(1..3, "ab", 1..3, "AB");
-        let same_group = Change::new(5..6, "c", 5..6, "C");
-        let mut later = Change::new(6..7, "d", 6..7, "D");
-        later.set_version(1);
-        let mut undo = vec![crossing, same_group, later];
-        rebase_layout(&mut undo, &[(0..2, 0), (2..8, 6)], true);
-        assert_eq!(undo.len(), 1);
-        assert_eq!(undo[0].new_range.start, 10);
-        assert_eq!(undo[0].old_text, "d");
+        let older = Change::new(0..0, "", 0..1, "X");
+        let mut crossing = Change::new(3..5, "ab", 3..6, "A!B");
+        crossing.set_version(1);
+        let mut same_group = Change::new(6..7, "c", 6..7, "C");
+        same_group.set_version(1);
+        let mut later = Change::new(7..8, "d", 7..8, "D");
+        later.set_version(2);
+        let mut undo = vec![older, crossing, same_group, later];
+        rebase_layout(&mut undo, &[(0..4, 0), (4..9, 8)], true);
+        assert_eq!(undo.len(), 2);
+        assert_eq!(undo[0].new_range.start, 0);
+        assert_eq!(undo[1].new_range.start, 11);
+        assert_eq!(undo[1].old_text, "d");
     }
 }

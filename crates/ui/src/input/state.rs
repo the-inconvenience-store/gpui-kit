@@ -927,11 +927,12 @@ impl InputState {
         self.replace_external_range(range, "", window, cx);
     }
 
-    /// Replace the buffer after an external structural edit without placing
-    /// it in Undo. `pieces` maps sorted, disjoint old UTF-8 byte ranges to
-    /// their new positions; bytes in each mapped piece are unchanged.
+    /// Apply an external structural edit without placing it in Undo.
+    /// `pieces` maps sorted, disjoint old UTF-8 byte ranges to their new
+    /// positions. `range` is the affected span in the old buffer, not UTF-16.
     pub fn replace_layout_outside_history(
         &mut self,
+        range: Range<usize>,
         text: &str,
         pieces: &[(Range<usize>, usize)],
         window: &mut Window,
@@ -940,7 +941,7 @@ impl InputState {
         let (undos, redos) = self.history.stacks_mut();
         rebase_layout(undos, pieces, true);
         rebase_layout(redos, pieces, false);
-        let range = self.range_to_utf16(&(0..self.text.len()));
+        let range = self.range_to_utf16(&range);
         self.replace_external_range(range, text, window, cx);
     }
 
